@@ -10,7 +10,7 @@
     header { background: #1f3a5f; color: #fff; padding: 18px 28px; }
     header a { color: #bfdbfe; text-decoration: none; font-size: 13px; }
     header h1 { margin: 6px 0 0; font-size: 19px; }
-    main { max-width: 1080px; margin: 24px auto; padding: 0 16px; }
+    main { max-width: 1120px; margin: 24px auto; padding: 0 16px; }
     .card { background: #fff; border-radius: 10px; padding: 20px 24px;
             box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 20px; }
     h2 { font-size: 16px; margin: 0 0 14px; }
@@ -28,23 +28,26 @@
     .RUNNING { background: #fef3c7; color: #92400e; }
     .DONE { background: #dbeafe; color: #1e40af; }
     .ASSEMBLED { background: #d1fae5; color: #065f46; }
+    .EXHAUSTED { background: #fee2e2; color: #991b1b; }
     .bar { background: #e5e7eb; border-radius: 999px; height: 16px; overflow: hidden; }
     .bar > div { height: 100%; background: #16a34a; transition: width .4s; }
     .stat { display: flex; gap: 30px; flex-wrap: wrap; margin-bottom: 16px; }
     .stat b { font-size: 24px; display: block; }
     .stat span { font-size: 12px; color: #64748b; }
-    .buffer-warn { color: #b45309; }
+    .fail-box { background: #fef2f2; border: 1px solid #fca5a5; border-radius: 8px;
+                padding: 14px 16px; margin-bottom: 16px; font-size: 13px; color: #991b1b; }
     .events { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
               max-height: 300px; overflow-y: auto; background: #0f172a;
               color: #cbd5e1; border-radius: 8px; padding: 12px; }
     .k-dispatch { color: #93c5fd; } .k-receive { color: #86efac; }
-    .k-assemble { color: #6ee7b7; } .k-hold, .k-held { color: #fcd34d; }
-    .k-redo { color: #fdba74; }
-    .k-stale, .k-duplicate, .k-error { color: #fca5a5; }
-    .k-done { color: #67e8f9; } .k-info, .k-debug { color: #94a3b8; }
+    .k-assemble, .k-choose, .k-done { color: #6ee7b7; }
+    .k-hold, .k-held { color: #fcd34d; } .k-redo { color: #fdba74; }
+    .k-stale, .k-duplicate, .k-error, .k-fail { color: #fca5a5; }
+    .k-info, .k-debug { color: #94a3b8; }
     .muted { color: #64748b; font-size: 12px; }
     .held-box { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 8px;
-                padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
+                padding: 12px 16px; margin-bottom: 12px; font-size: 13px; }
+    .num { font-variant-numeric: tabular-nums; }
   </style>
 </head>
 <body>
@@ -56,39 +59,52 @@
   <div class="card">
     <div class="stat">
       <div><b id="st-status">{{ job.status }}</b><span>作业状态</span></div>
-      <div><b id="st-progress-pct">{{ '%.1f' % (job.progress * 100) }}%</b>
-           <span>拼接进度（{{ job.assembled_bytes }} / {{ job.input_size }} 字节）</span></div>
-      <div><b id="st-buffered">{{ job.buffered }} / {{ job.max_buffered }}</b>
-           <span>暂存段数（已接收、等前段）</span></div>
-      <div><b id="st-next">{{ job.next_to_write }} / {{ job.total_chunks }}</b>
-           <span>下一个待拼接段号</span></div>
+      <div><b id="st-selected">{{ job.selected_total }}</b>
+           <span id="st-selected-label">当前已选成员总字节数</span></div>
+      <div><b id="st-limit">{{ job.size_limit if job.limit_set else '不限' }}</b>
+           <span>归档字节上限</span></div>
+      <div><b id="st-low-total">{{ job.low_total }}</b>
+           <span>已接收快档合计（超限才升级高档）</span></div>
+      <div><b id="st-high-done">{{ job.high_done_count }} / {{ job.total_chunks }}</b>
+           <span>实际做过高档压缩的段数</span></div>
     </div>
     <div class="bar"><div id="bar" style="width: {{ '%.2f' % (job.progress * 100) }}%"></div></div>
+    <p class="muted" id="progress-text" style="margin-top:8px">
+      快档完成 {{ job.low_done_count }} / {{ job.total_chunks }} 段
+    </p>
     <p style="margin-top:14px">
       <a id="download-link" href="{{ url_for('download', job_id=job.job_id) }}">
         <button id="download-btn" {% if not job.download_ready %}disabled{% endif %}>
-          下载 gzip 归档（全部拼好后可用）
+          下载 gzip 归档（全部拼好且达标后可用）
         </button>
       </a>
-      <span class="muted">解压后与原日志逐字节一致；归档含 {{ job.total_chunks }} 个 gzip 成员。</span>
+      <span class="muted">解压后与原日志逐字节一致；每段一个 gzip 成员，共 {{ job.total_chunks }} 个。</span>
     </p>
   </div>
 
+  <div class="card fail-box" id="fail-card"
+       style="{% if job.status != 'FAILED' %}display:none{% endif %}">
+    <h2 style="color:#991b1b;margin-top:0">超限：拒绝下载</h2>
+    <p id="fail-text">{{ job.failure_reason or '' }}</p>
+    <p>最小可达字节数：<b id="fail-min">{{ job.min_reachable if job.min_reachable is not none else '—' }}</b></p>
+  </div>
+
   <div class="card" id="held-card" style="display:none">
-    <h2>暂扣中的完成回报</h2>
+    <h2>暂扣中的快档回报</h2>
     <div id="held-list"></div>
   </div>
 
   <div class="card">
-    <h2>段视图（可人工干预）</h2>
+    <h2>段视图（可人工干预快档）</h2>
     <p class="muted">
-      <b>暂扣</b>：挂起该段下一次完成回报；<b>补做</b>：作废旧 attempt，让空闲的另一个执行器重压；
-      <b>放行</b>：释放被暂扣的旧回报——若该段已由补做完成，旧回报作为迟到结果丢弃，不覆盖、不重复写。
+      <b>暂扣</b>：挂起该段下一次快档回报；<b>补做</b>：作废旧 attempt，让空闲的另一个执行器重压快档；
+      <b>放行</b>：释放被暂扣的旧回报——若该段已由补做完成，旧回报作为迟到结果丢弃，不计入大小。
+      作废/迟到/重复的回报都不计入任何字节统计。
     </p>
     <table>
       <thead><tr>
         <th>段号</th><th>状态</th><th>attempt</th><th>最近执行器</th>
-        <th>暂扣</th><th>操作</th>
+        <th>快档字节</th><th>高档字节</th><th>选中</th><th>暂扣</th><th>操作</th>
       </tr></thead>
       <tbody id="chunk-rows"></tbody>
     </table>
@@ -102,7 +118,7 @@
 
 <script>
 const JOB_ID = {{ job.job_id | tojson }};
-const HELD = new Map();  // idx -> held record
+const HELD = new Map();
 
 async function post(url) {
   const r = await fetch(url, {method: 'POST'});
@@ -110,22 +126,43 @@ async function post(url) {
 }
 
 function stateLabel(s) {
-  return {PENDING:'待派工', RUNNING:'执行中', DONE:'已接收/暂存', ASSEMBLED:'已拼接'}[s] || s;
+  return {PENDING:'待派快档', RUNNING:'执行中', DONE:'已有结果', ASSEMBLED:'已拼接',
+          EXHAUSTED:'超限停用'}[s] || s;
 }
+
+function fmt(n) { return n === null || n === undefined ? '—' : n.toLocaleString(); }
 
 async function refresh() {
   const r = await fetch(`/api/jobs/${JOB_ID}`);
   const d = await r.json();
+  const running = d.status === 'RUNNING';
 
   document.getElementById('st-status').textContent = d.status;
-  document.getElementById('st-progress-pct').textContent = (d.progress * 100).toFixed(1) + '%';
-  document.getElementById('st-buffered').textContent = `${d.buffered} / ${d.max_buffered}`;
-  document.getElementById('st-next').textContent = `${d.next_to_write} / ${d.total_chunks}`;
+  document.getElementById('st-selected').textContent = fmt(d.selected_total);
+  document.getElementById('st-selected-label').textContent =
+      d.status === 'FAILED' ? '最小可达字节数（超限，拒绝下载）'
+                            : '当前已选成员总字节数';
+  document.getElementById('st-limit').textContent =
+      d.limit_set ? fmt(d.size_limit) : '不限';
+  document.getElementById('st-low-total').textContent = fmt(d.low_total);
+  document.getElementById('st-high-done').textContent =
+      `${d.high_done_count} / ${d.total_chunks}`;
   document.getElementById('bar').style.width = (d.progress * 100).toFixed(2) + '%';
+  document.getElementById('progress-text').textContent =
+      `快档完成 ${d.low_done_count} / ${d.total_chunks} 段；` +
+      `已实际做高档 ${d.high_done_count} 段；选中高档 ${d.chosen_high_count} 段`;
+
   const btn = document.getElementById('download-btn');
   btn.disabled = !d.download_ready;
-  document.getElementById('st-buffered').className =
-      d.buffered >= d.max_buffered ? 'buffer-warn' : '';
+
+  const failCard = document.getElementById('fail-card');
+  if (d.status === 'FAILED') {
+    failCard.style.display = '';
+    document.getElementById('fail-text').textContent = d.failure_reason || '';
+    document.getElementById('fail-min').textContent = fmt(d.min_reachable);
+  } else {
+    failCard.style.display = 'none';
+  }
 
   // 暂扣区
   HELD.clear();
@@ -138,8 +175,9 @@ async function refresh() {
     heldCard.style.display = '';
     heldList.innerHTML = d.held.map(h => `
       <div class="held-box">
-        段 ${h.idx}：attempt ${h.attempt}，执行器 ${h.worker}，
-        ${h.arrived ? (h.superseded ? '回报已到达，但已被补做取代（放行将丢弃）' : '回报已暂扣，等待放行')
+        段 ${h.idx}（快档 gzip1）：attempt ${h.attempt}，执行器 ${h.worker}，
+        ${h.arrived ? (h.superseded ? `回报已到达（${fmt(h.size)} B），但已被补做取代（放行将丢弃，不计入大小）`
+                                    : `回报已暂扣（${fmt(h.size)} B），等待放行，暂不计入大小`)
                     : '已设卡，等待回报到达'}
         <button class="warn" onclick="act(${h.idx},'release')">放行旧回报</button>
       </div>`).join('');
@@ -148,14 +186,21 @@ async function refresh() {
   // 段表
   document.getElementById('chunk-rows').innerHTML = d.chunks.map(c => {
     const held = HELD.get(c.idx);
-    const canHold = (c.state === 'PENDING' || c.state === 'RUNNING') && !held;
-    const canRedo = c.state === 'PENDING' || c.state === 'RUNNING';
-    const canRelease = !!held;
+    const canHold = running && c.low_size === null && !held;
+    const canRedo = running && c.low_size === null && c.state !== 'ASSEMBLED';
+    const canRelease = !!held && running;
+    const chosen = c.chosen
+        ? (c.chosen === 'high' ? `高档 ${fmt(c.high_size)}` : `快档 ${fmt(c.low_size)}`)
+        : '待定';
     return `<tr>
       <td>${c.idx}</td>
-      <td><span class="state ${c.state}">${stateLabel(c.state)}</span></td>
+      <td><span class="state ${c.state}">${stateLabel(c.state)}</span>
+          ${held ? '<span class="state RUNNING">暂扣中</span>' : ''}</td>
       <td>${c.attempt}</td>
       <td>${c.last_worker === null ? '—' : '执行器 ' + c.last_worker}</td>
+      <td class="num">${fmt(c.low_size)}</td>
+      <td class="num">${fmt(c.high_size)}</td>
+      <td>${chosen}</td>
       <td>${held ? '是' : '否'}</td>
       <td>
         <button class="warn" ${canHold ? '' : 'disabled'}

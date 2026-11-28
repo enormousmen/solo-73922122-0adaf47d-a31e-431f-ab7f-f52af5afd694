@@ -1,4 +1,4 @@
-"""Flask 网页层：上传、作业监控、暂扣/补做/放行操作、归档下载。"""
+"""Flask 网页层：上传（含归档字节上限）、作业监控、快档暂扣/补做/放行、下载。"""
 
 from __future__ import annotations
 
@@ -31,6 +31,20 @@ def _json_error(message: str, code: int = 400):
     return jsonify({"ok": False, "reason": message}), code
 
 
+def _parse_size_limit(raw: str) -> tuple[bool, object]:
+    """解析表单里的字节上限；空值表示不限。返回 (ok, value/reason)。"""
+    text = (raw or "").strip()
+    if text == "":
+        return True, None
+    try:
+        value = int(text)
+    except ValueError:
+        return False, "归档上限必须是整数（字节）"
+    if value < 0:
+        return False, "归档上限不能为负数"
+    return True, value
+
+
 @app.get("/")
 def index():
     jobs = sorted(registry.all(), key=lambda j: j.created_at, reverse=True)
@@ -46,13 +60,17 @@ def create_job():
         return _json_error("请选择要上传的日志文件")
     safe_name = secure_filename(upload.filename) or "uploaded.log"
 
+    ok, size_limit = _parse_size_limit(request.form.get("size_limit", ""))
+    if not ok:
+        return _json_error(size_limit)
+
     job_id = uuid.uuid4().hex[:12]
     job_dir = os.path.join(DATA_DIR, job_id)
     os.makedirs(job_dir, exist_ok=True)
     upload_path = os.path.join(job_dir, "input" + os.path.splitext(safe_name)[1])
     upload.save(upload_path)
 
-    # 测试钩子：?slow=段号:秒,段号:秒 —— 让指定段压缩更慢，稳定制造乱序。
+    # 测试钩子：?slow=段号:秒,段号:秒 —— 让指定段压缩更慢，稳定制造时序。
     slow: dict[int, float] = {}
     raw_slow = request.form.get("slow", "").strip()
     if raw_slow:
@@ -63,7 +81,8 @@ def create_job():
         except ValueError:
             return _json_error("slow 参数格式应为 段号:秒,段号:秒")
 
-    job = registry.create(upload_path, safe_name, slow_delays=slow)
+    job = registry.create(upload_path, safe_name, size_limit=size_limit,
+                          slow_delays=slow)
     return redirect(url_for("job_page", job_id=job.job_id))
 
 
@@ -84,7 +103,7 @@ def hold_chunk(job_id: str, idx: int):
     job = _get_job_or_404(job_id)
     if idx >= len(job.chunks):
         return _json_error("段号超出范围", 404)
-    result = job.hold_chunk(idx)
+    result = job.hold_chunk(idx, request.form.get("level", "low"))
     code = 200 if result.get("ok") else 409
     return jsonify(result), code
 
@@ -104,7 +123,7 @@ def release_report(job_id: str, idx: int):
     job = _get_job_or_404(job_id)
     if idx >= len(job.chunks):
         return _json_error("段号超出范围", 404)
-    result = job.release_report(idx)
+    result = job.release_report(idx, request.form.get("level", "low"))
     code = 200 if result.get("ok") else 409
     return jsonify(result), code
 
@@ -125,6 +144,9 @@ def set_slow(job_id: str, idx: int):
 @app.get("/jobs/<job_id>/download")
 def download(job_id: str):
     job = _get_job_or_404(job_id)
+    if job.status == "FAILED":
+        abort(409, description=(job.failure_reason or
+                                "归档超出字节上限，拒绝下载"))
     if job.status != "DONE":
         abort(409, description="归档尚未全部拼接完成，暂不可下载")
     download_name = os.path.splitext(job.original_name)[0] + ".log.gz"

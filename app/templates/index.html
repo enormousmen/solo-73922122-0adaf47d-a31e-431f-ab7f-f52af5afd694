@@ -63,8 +63,13 @@
     <h2>上传日志</h2>
     <form action="{{ url_for('create_job') }}" method="post" enctype="multipart/form-data">
       <input type="file" name="logfile" required>
-      <p class="muted">单文件上限 {{ max_upload_mib }} MiB。可选测试钩子：
-        <code>slow=段号:秒,段号:秒</code> 让指定段压缩变慢以制造乱序。</p>
+      <p class="muted">单文件上限 {{ max_upload_mib }} MiB。归档字节上限（可选）：
+        填写后先压快档 gzip1，快档合计超限才升级高档 gzip9；留空表示不限。</p>
+      <input type="number" name="size_limit" min="0" step="1"
+             placeholder="归档字节上限（如 1048576，留空不限）"
+             style="width:280px;padding:6px;border:1px solid #cbd5e1;border-radius:6px">
+      <p class="muted">可选测试钩子：
+        <code>slow=段号:秒,段号:秒</code> 让指定段压缩变慢以制造时序。</p>
       <input type="text" name="slow" placeholder="例如 0:2,3:1"
              style="width:220px;padding:6px;border:1px solid #cbd5e1;border-radius:6px">
       <button type="submit">上传并归档</button>
@@ -75,13 +80,16 @@
     <h2>作业列表</h2>
     {% if jobs %}
     <table>
-      <thead><tr><th>作业</th><th>原始文件</th><th>段数</th><th>状态</th><th>创建时间</th></tr></thead>
+      <thead><tr><th>作业</th><th>原始文件</th><th>段数</th><th>字节上限</th>
+        <th>已选字节</th><th>状态</th><th>创建时间</th></tr></thead>
       <tbody>
       {% for j in jobs %}
         <tr>
           <td><a class="joblink" href="{{ url_for('job_page', job_id=j.job_id) }}">{{ j.job_id }}</a></td>
           <td>{{ j.original_name }}</td>
           <td>{{ j.total_chunks }}</td>
+          <td>{{ j.size_limit if j.size_limit is not none else '不限' }}</td>
+          <td>{{ j.snapshot().selected_total if j.status == 'DONE' else '—' }}</td>
           <td><span class="badge {{ j.status }}">{{ j.status }}</span></td>
           <td class="muted">{{ j.created_at | round(1) }}</td>
         </tr>
